@@ -45,9 +45,9 @@ func main() {
 	if err := redisclient.Init(); err != nil {
 		logger.L.Fatalf("Redis初始化失败: %v", err)
 	}
-	// 从MySQL预热结束时间key，防止旧活动升级后出现结束时间校验空窗
-	if err := service.WarmActivityEndTimeKeys(context.Background()); err != nil {
-		logger.L.Fatalf("结束时间key预热失败: %v", err)
+	// 从MySQL预热起止时间key，防止旧活动升级后出现起止时间校验空窗
+	if err := service.WarmActivityTimeKeys(context.Background()); err != nil {
+		logger.L.Fatalf("起止时间key预热失败: %v", err)
 	}
 	// rabbitmq
 	if err := mq.InitRabbitMQ(); err != nil {

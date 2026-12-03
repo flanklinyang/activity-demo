@@ -22,6 +22,7 @@ const (
 	signUpResultQuotaExhausted
 	signUpResultActivityMissing
 	signUpResultActivityEnded
+	signUpResultNotStarted
 )
 
 var signUpLua = redis.NewScript(`
@@ -30,22 +31,28 @@ var signUpLua = redis.NewScript(`
 	local quotaKey = KEYS[1]
 	local userSignKey = KEYS[2]
 	local endTimeKey = KEYS[3]
+	local startTimeKey = KEYS[4]
 	local userId = ARGV[1]
 
 	local quota = redis.call("GET", quotaKey)
 	local endTimeRaw = redis.call("GET", endTimeKey)
-	if not quota or not endTimeRaw then
+	local startTimeRaw = redis.call("GET", startTimeKey)
+	if not quota or not endTimeRaw or not startTimeRaw then
 		return 3 -- 活动不存在或运行期元数据未就绪
 	end
 
 	local endTime = tonumber(endTimeRaw)
-	if endTime == nil then
+	local startTime = tonumber(startTimeRaw)
+	if endTime == nil or startTime == nil then
 		return 3
 	end
 	local redisTime = redis.call("TIME")
 	local now = tonumber(redisTime[1])
 	if endTime > 0 and now >= endTime then
 		return 4 -- 活动已结束
+	end
+	if startTime > 0 and now < startTime then
+		return 5 -- 活动未开始报名
 	end
 
 	-- 判断是否已经报名
@@ -63,17 +70,22 @@ var signUpLua = redis.NewScript(`
 	return 0
 `)
 
+func activityStartTimeKey(activityID int64) string {
+	return fmt.Sprintf("activity:start_time:%d", activityID)
+}
+
 func activityEndTimeKey(activityID int64) string {
 	return fmt.Sprintf("activity:end_time:%d", activityID)
 }
 
 // 活动报名：Redis Lua扣库存（AOF fsync后响应=事实源），发送RabbitMQ消息异步落库
 func SignUpActivity(ctx context.Context, activityId, userId int64) error {
-	// 1. Lua脚本校验结束时间、扣减名额、判断是否已报名
+	// 1. Lua脚本校验起止时间、扣减名额、判断是否已报名
 	quotaKey := fmt.Sprintf("activity:quota:%d", activityId)
 	signSetKey := fmt.Sprintf("activity:sign:%d", activityId)
+	startTimeKey := activityStartTimeKey(activityId)
 	endTimeKey := activityEndTimeKey(activityId)
-	keys := []string{quotaKey, signSetKey, endTimeKey}
+	keys := []string{quotaKey, signSetKey, startTimeKey, endTimeKey}
 	resp, err := signUpLua.Run(ctx, redisclient.Rdb, keys, userId).Int64()
 	if err != nil {
 		metrics.SignupTotal.WithLabelValues("error").Inc()
@@ -92,6 +104,9 @@ func SignUpActivity(ctx context.Context, activityId, userId int64) error {
 	case signUpResultActivityEnded:
 		metrics.SignupTotal.WithLabelValues("activity_ended").Inc()
 		return ErrActivityEnded
+	case signUpResultNotStarted:
+		metrics.SignupTotal.WithLabelValues("activity_not_started").Inc()
+		return ErrActivityNotStarted
 	}
 	metrics.SignupTotal.WithLabelValues("ok").Inc()
 
@@ -142,8 +157,9 @@ func CreateActivity(ctx context.Context, title, content string, total, startTime
 	// 不做删除补偿——消除双写的删除歧义与孤儿窗口；Redis故障时报名链路本身
 	// 不可用，且业务上报名通常数天后才开放，60s修复窗口无感
 	quotaKey := fmt.Sprintf("activity:quota:%d", act.ID)
+	startTimeKey := activityStartTimeKey(int64(act.ID))
 	endTimeKey := activityEndTimeKey(int64(act.ID))
-	if err := redisclient.Rdb.MSet(ctx, quotaKey, total, endTimeKey, endTime).Err(); err != nil {
+	if err := redisclient.Rdb.MSet(ctx, quotaKey, total, startTimeKey, startTime, endTimeKey, endTime).Err(); err != nil {
 		logger.L.Warnw("运行期key写入失败，等待对账修复", "activityId", act.ID, "err", err)
 	}
 	return &act, nil

@@ -23,7 +23,7 @@ var (
 
 	SignupTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "signup_total",
-		Help: "报名结果计数（ok/already_signed/quota_exhausted/activity_missing/activity_ended/error）",
+		Help: "报名结果计数（ok/already_signed/quota_exhausted/activity_not_started/activity_missing/activity_ended/error）",
 	}, []string{"result"})
 
 	MQPublishTotal = promauto.NewCounterVec(prometheus.CounterOpts{
