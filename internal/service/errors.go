@@ -13,4 +13,5 @@ var (
 	ErrAlreadySignedUp = newBizError("你已经报名该活动")
 	ErrQuotaExhausted  = newBizError("名额不足")
 	ErrActivityMissing = newBizError("活动不存在或未开放报名")
+	ErrActivityEnded   = newBizError("活动已结束")
 )

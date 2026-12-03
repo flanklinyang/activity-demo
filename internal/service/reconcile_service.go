@@ -42,6 +42,31 @@ func reconcileInterval() time.Duration {
 	return interval
 }
 
+// WarmActivityEndTimeKeys 启动时从MySQL预热未结束活动的结束时间key，
+// 避免旧数据升级后出现结束时间校验空窗。
+func WarmActivityEndTimeKeys(ctx context.Context) error {
+	var activities []model.Activity
+	if err := repository.DB.Select("id", "end_time").Find(&activities).Error; err != nil {
+		return err
+	}
+	now := time.Now().Unix()
+	pipe := redisclient.Rdb.Pipeline()
+	commands := 0
+	for i := range activities {
+		act := &activities[i]
+		if act.EndTime > 0 && now >= act.EndTime {
+			continue
+		}
+		pipe.Set(ctx, activityEndTimeKey(int64(act.ID)), act.EndTime, 0)
+		commands++
+	}
+	if commands == 0 {
+		return nil
+	}
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
 // Reconcile 对全部活动执行一次对账
 func Reconcile(ctx context.Context) error {
 	start := time.Now()
@@ -72,14 +97,26 @@ func Reconcile(ctx context.Context) error {
 func reconcileActivity(ctx context.Context, act *model.Activity) error {
 	quotaKey := fmt.Sprintf("activity:quota:%d", act.ID)
 	signKey := fmt.Sprintf("activity:sign:%d", act.ID)
+	endTimeKey := activityEndTimeKey(int64(act.ID))
 	// 已结束活动：key缺失视为已清理不复活；DB同步完成后清理运行期key
-	ended := act.EndTime > 0 && time.Now().Unix() > act.EndTime
+	ended := act.EndTime > 0 && time.Now().Unix() >= act.EndTime
 
-	exists, err := redisclient.Rdb.Exists(ctx, quotaKey).Result()
+	quotaExists, err := redisclient.Rdb.Exists(ctx, quotaKey).Result()
 	if err != nil {
 		return err
 	}
-	if exists == 0 && !ended {
+	endTimeExists, err := redisclient.Rdb.Exists(ctx, endTimeKey).Result()
+	if err != nil {
+		return err
+	}
+	if !ended && endTimeExists == 0 {
+		if err := redisclient.Rdb.Set(ctx, endTimeKey, act.EndTime, 0).Err(); err != nil {
+			return err
+		}
+		metrics.ReconcileActionsTotal.WithLabelValues("repair").Inc()
+		logger.L.Infow("对账修复缺失结束时间key", "activityId", act.ID, "endTime", act.EndTime)
+	}
+	if quotaExists == 0 && !ended {
 		// 自愈：名额key缺失（创建时Redis写入失败或误删）时从DB恢复。
 		// 安全前提：key缺失期间报名Lua返回「活动不可用」，不会有新报名；
 		// 减去已报名集合大小防手动删key后名额被重置。
@@ -116,7 +153,7 @@ func reconcileActivity(ctx context.Context, act *model.Activity) error {
 			// 已结束且DB已同步：清理运行期key，报名历史以MySQL为准。
 			// 幂等：下轮DEL返回0，不再打日志。key删除后报名Lua对已结束
 			// 活动返回「活动不存在」，天然fail closed。
-			if del, err := redisclient.Rdb.Del(ctx, quotaKey, signKey).Result(); err != nil {
+			if del, err := redisclient.Rdb.Del(ctx, quotaKey, signKey, endTimeKey).Result(); err != nil {
 				return err
 			} else if del > 0 {
 				metrics.ReconcileActionsTotal.WithLabelValues("expire").Inc()
@@ -166,24 +203,31 @@ func reconcileOrphans(ctx context.Context) error {
 	for _, id := range ids {
 		dbSet[id] = struct{}{}
 	}
-	var orphans []int64
-	iter := redisclient.Rdb.Scan(ctx, 0, "activity:quota:*", 1000).Iterator()
-	for iter.Next(ctx) {
-		id, err := strconv.ParseInt(strings.TrimPrefix(iter.Val(), "activity:quota:"), 10, 64)
-		if err != nil {
-			continue
+	candidates := make(map[int64]struct{})
+	for _, keyPrefix := range []string{"activity:quota:", "activity:sign:", "activity:end_time:"} {
+		iter := redisclient.Rdb.Scan(ctx, 0, keyPrefix+"*", 1000).Iterator()
+		for iter.Next(ctx) {
+			id, err := strconv.ParseInt(strings.TrimPrefix(iter.Val(), keyPrefix), 10, 64)
+			if err != nil {
+				continue
+			}
+			candidates[id] = struct{}{}
 		}
+		if err := iter.Err(); err != nil {
+			return err
+		}
+	}
+	var orphans []int64
+	for id := range candidates {
 		if _, ok := dbSet[id]; !ok {
 			orphans = append(orphans, id)
 		}
 	}
-	if err := iter.Err(); err != nil {
-		return err
-	}
 	for _, id := range orphans {
 		if err := redisclient.Rdb.Del(ctx,
 			fmt.Sprintf("activity:quota:%d", id),
-			fmt.Sprintf("activity:sign:%d", id)).Err(); err != nil {
+			fmt.Sprintf("activity:sign:%d", id),
+			activityEndTimeKey(id)).Err(); err != nil {
 			logger.L.Errorw("清理孤儿key失败", "activityId", id, "err", err)
 			continue
 		}

@@ -10,7 +10,7 @@
                     ┌────▼─────┐
                     │  Gin API │  JWT鉴权 + 每用户20req/s限流
                     └────┬─────┘
-                         │  Lua原子: 查重(SISMEMBER) + 扣名额(DECR) + 登记(SADD)
+                         │  Lua原子: 结束时间校验(TIME) + 查重(SISMEMBER) + 扣名额(DECR) + 登记(SADD)
                     ┌────▼─────┐
                     │   Redis  │  AOF fsync 落盘即报名成立（事实源）
                     └────┬─────┘
@@ -26,7 +26,7 @@
 
    定时对账（默认60s）：Redis报名集合 vs MySQL记录 → 差集补发MQ
    门控：近2×间隔内有消费丢弃则跳过本轮补发，防DB故障期间churn
-   自愈：修复缺失名额key（DB恢复）、清理孤儿key（含脏报名记录）
+   自愈：修复缺失名额/结束时间key（DB恢复）、清理孤儿key（含脏报名记录）
    到期清理：活动超过end_time且DB已同步后，清理其运行期key
 
    监控与健康检查：GET /metrics（Prometheus） /healthz /readyz
@@ -34,9 +34,9 @@
 
 ## 核心设计
 
-- **Redis 是运行期事实源**：Lua 脚本原子完成查重与扣名额，`appendfsync always` 落盘即报名成立；MySQL 只是最终一致记录
+- **Redis 是运行期事实源**：Lua 脚本使用 Redis 服务端时间校验 `end_time`，并原子完成查重与扣名额，`appendfsync always` 落盘即报名成立；MySQL 只是最终一致记录
 - **报名成功语义**：Redis 持久化成功即返回成功；MQ 发布失败只记日志，由对账兜底补发（避免"被告知失败但事实源记着成功"的矛盾）
-- **创建链路一致性**：MySQL 是唯一事实源，创建只写 DB 返回即成立；Redis 名额 key 是派生缓存（创建时预热，失败仅告警，不做删除补偿）；对账自愈修复缺失 key、清理孤儿 key，活动超过 `end_time` 且 DB 同步完成后自动清理运行期 key
+- **创建链路一致性**：MySQL 是唯一事实源，创建只写 DB 返回即成立；Redis 名额/结束时间 key 是派生缓存（创建时预热，失败仅告警，不做删除补偿）；启动和对账会从 MySQL 修复缺失 key，活动超过 `end_time` 且 DB 同步完成后自动清理运行期 key
 - **异步落库幂等**：`(activity_id, user_id)` 联合唯一索引兜底防重复；重试计数放消息体（header 修改不生效）
 - **重试耗尽即丢弃**：消息重试 3 次后丢弃并记录统计，恢复交给对账——不维护死信队列（本架构下死信无正确性职责：报名事实在 Redis，可被对账恢复）
 - **对账丢弃门控**：近 2×间隔内发生过消费丢弃（DB 写入不健康）则跳过本轮补发，避免对账补发与消费重试互相放大
@@ -144,8 +144,8 @@ curl -X POST http://127.0.0.1:8080/api/activity/1/signup -H "Authorization: Bear
 |---|---|---|---|
 | POST | `/api/register` | 注册，body: `{username, password}`（用户名3-50字符，密码6-72字符） | 无 |
 | POST | `/api/login` | 登录，返回 JWT token；失败统一返回"用户名或密码错误"（防账号枚举） | 无 |
-| POST | `/api/activity` | 创建活动，body: `{title, content, total_quota, start_time?, end_time?}`（标题1-128字符，名额1-1000000；时间Unix秒可选，`end_time` 过后对账自动清理运行期key） | Bearer |
-| POST | `/api/activity/:id/signup` | 报名（重复报名/名额不足/活动不存在均返回对应业务错误） | Bearer |
+| POST | `/api/activity` | 创建活动，body: `{title, content, total_quota, start_time?, end_time?}`（标题1-128字符，名额1-1000000；时间Unix秒可选，`end_time` 过后立即拒绝报名，DB同步后对账清理运行期key） | Bearer |
+| POST | `/api/activity/:id/signup` | 报名（重复报名/名额不足/活动已结束/活动不存在均返回对应业务错误） | Bearer |
 | GET | `/metrics` | Prometheus 指标 | 无 |
 | GET | `/healthz` | 存活探针 | 无 |
 | GET | `/readyz` | 就绪探针（DB/Redis/MQ 全可用才200，供负载均衡摘流） | 无 |
@@ -159,7 +159,7 @@ curl -X POST http://127.0.0.1:8080/api/activity/1/signup -H "Authorization: Bear
 Prometheus 抓取 `GET /metrics`，核心指标：
 
 - `http_requests_total` / `http_request_duration_seconds`：请求量与延迟（按路由）
-- `signup_total{result}`：报名结果分布（成功/已报名/名额不足/活动不可用/错误）
+- `signup_total{result}`：报名结果分布（成功/已报名/名额不足/活动已结束/活动不可用/错误）
 - `mq_publish_total` / `mq_consume_total{result}`：MQ 发布与消费（成功/重试/丢弃）
 - `reconcile_duration_seconds` / `reconcile_actions_total{action}`：对账耗时与动作（repair/clean/resend）
 - `mq_queue_depth`：业务队列积压
@@ -198,6 +198,6 @@ go run ./loadtest -users 30000 -qps 1000 -duration 30 \
 
 - **舒适区**：单实例持续 1000 QPS 无积压；2000 QPS 突发可扛（事后收敛），持续 2000 QPS 需扩容消费者（`consumer_count=10`）或批量插入
 - **单点**：Redis 已接入主从+哨兵（切换行为见第四轮压测报告），MySQL/RabbitMQ 仍为单实例
-- **名额key预热失败窗口**：创建时 Redis 不可用则名额 key 缺失，该活动报名 fail closed，至多一个对账周期（60s）后自愈；报名通常数天后才开放，实际无感。Redis 故障期间报名链路本身也不可用，不构成额外影响
-- **已结束活动清理**：`end_time` 过后且 DB 同步完成（报名记录数覆盖 Redis 集合、队列无积压）的下一轮对账内清理运行期 key；清理后该活动报名天然 fail closed（Lua 返回「活动不存在」），历史报名数据以 MySQL 为准。`end_time` 到清理之间（最长一个对账周期）报名仍可成功，如需严格按结束时间拒绝报名，需在报名 Lua 中增加 EndTime 校验
+- **运行期key预热失败窗口**：创建时 Redis 不可用则名额/结束时间 key 缺失，该活动报名 fail closed，至多一个对账周期（60s）后自愈；报名通常数天后才开放，实际无感。Redis 故障期间报名链路本身也不可用，不构成额外影响
+- **已结束活动清理**：报名 Lua 在每次请求内读取 Redis 服务端时间并校验运行期 `end_time` key，`end_time` 过后立即返回「活动已结束」；DB 同步完成（报名记录数覆盖 Redis 集合、队列无积压）的下一轮对账再清理运行期 key，清理后 Lua 返回「活动不存在」，历史报名数据以 MySQL 为准
 - **指标为单实例内存态**：进程重启计数归零，生产可接 Prometheus 持久化；日志为标准输出 JSON，接入采集器即可

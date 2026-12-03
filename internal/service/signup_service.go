@@ -16,48 +16,82 @@ import (
 	"gorm.io/gorm"
 )
 
+const (
+	signUpResultOK int64 = iota
+	signUpResultAlreadySigned
+	signUpResultQuotaExhausted
+	signUpResultActivityMissing
+	signUpResultActivityEnded
+)
+
+var signUpLua = redis.NewScript(`
+	redis.replicate_commands()
+
+	local quotaKey = KEYS[1]
+	local userSignKey = KEYS[2]
+	local endTimeKey = KEYS[3]
+	local userId = ARGV[1]
+
+	local quota = redis.call("GET", quotaKey)
+	local endTimeRaw = redis.call("GET", endTimeKey)
+	if not quota or not endTimeRaw then
+		return 3 -- 活动不存在或运行期元数据未就绪
+	end
+
+	local endTime = tonumber(endTimeRaw)
+	if endTime == nil then
+		return 3
+	end
+	local redisTime = redis.call("TIME")
+	local now = tonumber(redisTime[1])
+	if endTime > 0 and now >= endTime then
+		return 4 -- 活动已结束
+	end
+
+	-- 判断是否已经报名
+	if redis.call("SISMEMBER", userSignKey, userId) == 1 then
+		return 1
+	end
+
+	local remain = tonumber(quota)
+	if remain == nil or remain <= 0 then
+		return 2
+	end
+
+	redis.call("DECR", quotaKey)
+	redis.call("SADD", userSignKey, userId)
+	return 0
+`)
+
+func activityEndTimeKey(activityID int64) string {
+	return fmt.Sprintf("activity:end_time:%d", activityID)
+}
+
 // 活动报名：Redis Lua扣库存（AOF fsync后响应=事实源），发送RabbitMQ消息异步落库
 func SignUpActivity(ctx context.Context, activityId, userId int64) error {
-	// 1. Lua脚本扣减名额 + 判断是否已报名
-	luaScript := redis.NewScript(`
-		local quotaKey = KEYS[1]
-		local userSignKey = KEYS[2]
-		local activityId = ARGV[1]
-		local userId = ARGV[2]
-		-- 判断是否已经报名
-		if redis.call("SISMEMBER", userSignKey, userId) == 1 then
-			return 1
-		end
-		local quota = redis.call("GET", quotaKey)
-		if not quota then
-			return 3 -- 活动不存在（名额key未初始化）
-		end
-		local remain = tonumber(quota)
-		if remain == nil or remain <= 0 then
-			return 2
-		end
-		redis.call("DECR", quotaKey)
-		redis.call("SADD", userSignKey, userId)
-		return 0
-	`)
+	// 1. Lua脚本校验结束时间、扣减名额、判断是否已报名
 	quotaKey := fmt.Sprintf("activity:quota:%d", activityId)
 	signSetKey := fmt.Sprintf("activity:sign:%d", activityId)
-	keys := []string{quotaKey, signSetKey}
-	resp, err := luaScript.Run(ctx, redisclient.Rdb, keys, activityId, userId).Int64()
+	endTimeKey := activityEndTimeKey(activityId)
+	keys := []string{quotaKey, signSetKey, endTimeKey}
+	resp, err := signUpLua.Run(ctx, redisclient.Rdb, keys, userId).Int64()
 	if err != nil {
 		metrics.SignupTotal.WithLabelValues("error").Inc()
 		return err
 	}
 	switch resp {
-	case 1:
+	case signUpResultAlreadySigned:
 		metrics.SignupTotal.WithLabelValues("already_signed").Inc()
 		return ErrAlreadySignedUp
-	case 2:
+	case signUpResultQuotaExhausted:
 		metrics.SignupTotal.WithLabelValues("quota_exhausted").Inc()
 		return ErrQuotaExhausted
-	case 3:
+	case signUpResultActivityMissing:
 		metrics.SignupTotal.WithLabelValues("activity_missing").Inc()
 		return ErrActivityMissing
+	case signUpResultActivityEnded:
+		metrics.SignupTotal.WithLabelValues("activity_ended").Inc()
+		return ErrActivityEnded
 	}
 	metrics.SignupTotal.WithLabelValues("ok").Inc()
 
@@ -92,7 +126,7 @@ func ConsumeSignUpMsg(ctx context.Context, msg *mq.SignUpMsg) error {
 	return err
 }
 
-// 创建活动：MySQL是唯一事实源，Redis名额key只是派生缓存（创建时预热）
+// 创建活动：MySQL是唯一事实源，Redis运行期key只是派生缓存（创建时预热）
 func CreateActivity(ctx context.Context, title, content string, total, startTime, endTime int64) (*model.Activity, error) {
 	act := model.Activity{
 		Title:      title,
@@ -104,12 +138,13 @@ func CreateActivity(ctx context.Context, title, content string, total, startTime
 	if err := repository.DB.Create(&act).Error; err != nil {
 		return nil, err
 	}
-	// 名额key预热：失败不影响创建成功（事实源在MySQL），对账一个周期内自愈修复。
+	// 运行期key预热：失败不影响创建成功（事实源在MySQL），对账一个周期内自愈修复。
 	// 不做删除补偿——消除双写的删除歧义与孤儿窗口；Redis故障时报名链路本身
 	// 不可用，且业务上报名通常数天后才开放，60s修复窗口无感
-	key := fmt.Sprintf("activity:quota:%d", act.ID)
-	if err := redisclient.Rdb.Set(ctx, key, total, 0).Err(); err != nil {
-		logger.L.Warnw("名额key写入失败，等待对账修复", "activityId", act.ID, "err", err)
+	quotaKey := fmt.Sprintf("activity:quota:%d", act.ID)
+	endTimeKey := activityEndTimeKey(int64(act.ID))
+	if err := redisclient.Rdb.MSet(ctx, quotaKey, total, endTimeKey, endTime).Err(); err != nil {
+		logger.L.Warnw("运行期key写入失败，等待对账修复", "activityId", act.ID, "err", err)
 	}
 	return &act, nil
 }
