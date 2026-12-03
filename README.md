@@ -8,7 +8,7 @@
                       报名请求
                          │
                     ┌────▼─────┐
-                    │  Gin API │  JWT鉴权 + 每用户20req/s限流
+                    │  Gin API │  JWT鉴权(admin/学生角色) + 每用户20req/s限流
                     └────┬─────┘
                          │  Lua原子: 起止时间校验(TIME) + 查重(SISMEMBER) + 扣名额(DECR) + 登记(SADD)
                     ┌────▼─────┐
@@ -41,6 +41,7 @@
 - **重试耗尽即丢弃**：消息重试 3 次后丢弃并记录统计，恢复交给对账——不维护死信队列（本架构下死信无正确性职责：报名事实在 Redis，可被对账恢复）
 - **对账丢弃门控**：近 2×间隔内发生过消费丢弃（DB 写入不健康）则跳过本轮补发，避免对账补发与消费重试互相放大
 - **已报名人数不落库统计**：报名表不维护计数字段，避免异步落库下的计数一致性问题；运行期如需计数直接读 Redis 报名集合 `SCARD`（O(1)），对账修复名额 key 时也以它为准；活动结束后运行期 key 被对账清理，历史报名数以 MySQL 为准
+- **RBAC 角色隔离**：注册接口只产生学生（防水平越权注册管理员）；管理员由 `auth.admins` 配置白名单在登录时提权签发 admin 角色 token——创建活动仅 admin、报名仅 student，权限变更走配置不走注册接口
 - **生产化配套**：优雅退出（信号→停止接收→按序关闭MQ/Redis/DB）、MQ 断线自动重连、结构化日志（zap JSON）、Prometheus 指标与健康检查、限流（每用户20/s + 公开接口每IP10/s）、输入校验与错误分类（业务错误/系统错误分离，真实 HTTP 状态码）
 
 ## 技术栈
@@ -51,7 +52,7 @@
 | 数据库 | MySQL + GORM（AutoMigrate，连接池含最大存活时间） |
 | 缓存/事实源 | Redis（go-redis v9） |
 | 消息队列 | RabbitMQ（amqp091-go，生产者确认 + 手动 ACK + 断线重连） |
-| 鉴权 | JWT（golang-jwt/v5，HS256 算法白名单）+ bcrypt |
+| 鉴权 | JWT（golang-jwt/v5，HS256 算法白名单）+ bcrypt + 角色白名单提权 |
 | 配置 | Viper（config.yaml + 环境变量覆盖 + 启动校验） |
 | 日志 | zap（JSON 结构化） |
 | 监控 | Prometheus client（/metrics + /healthz + /readyz） |
@@ -69,7 +70,7 @@ internal/handler/       HTTP 处理器（业务/系统错误分类、健康检�
 internal/service/       报名(Lua扣名额) / 认证 / 对账(补发+自愈) / 业务错误定义
 internal/logger/        zap 结构化日志
 internal/metrics/       Prometheus 指标与 HTTP 中间件
-middleware/             JwtAuth / Limiter(用户) / IPLimiter / Recover
+middleware/             JwtAuth / RequireRole(角色) / Limiter(用户) / IPLimiter / Recover
 pkg/response.go         统一响应 {code, msg, data}，真实 HTTP 状态码
 loadtest/               压测客户端（注册→登录→建活动→报名→一致性校验）
 docs/                   压测报告
@@ -107,6 +108,8 @@ docs/                   压测报告
 
    启动时校验必填项；`jwt.secret` 为默认值或过短会打告警（生产必须更换）。
 
+   管理员由 `auth.admins` 白名单提权：注册接口只产生学生，把用户名加入 `auth.admins` 后**重新登录**即获得 admin 角色（可创建活动）。角色在 token 签发时确定，改白名单不影响已签发的 token。
+
 ### 运行
 
 ```bash
@@ -119,33 +122,38 @@ go build -o activity.exe .
 ### 验证
 
 ```bash
-# 注册
+# 注册（注册接口只产生学生角色）
 curl -X POST http://127.0.0.1:8080/api/register -H "Content-Type: application/json" \
   -d '{"username":"alice","password":"123456"}'
+curl -X POST http://127.0.0.1:8080/api/register -H "Content-Type: application/json" \
+  -d '{"username":"bob","password":"123456"}'
 
-# 登录拿 token
+# 管理员提权：把 "bob" 加入 config.yaml 的 auth.admins 列表
+# 分别登录拿 token（bob=admin 可建活动，alice=学生可报名）
+curl -X POST http://127.0.0.1:8080/api/login -H "Content-Type: application/json" \
+  -d '{"username":"bob","password":"123456"}'
 curl -X POST http://127.0.0.1:8080/api/login -H "Content-Type: application/json" \
   -d '{"username":"alice","password":"123456"}'
 
-# 创建活动（token 替换为上一步返回值）
+# 创建活动（管理员 token）
 curl -X POST http://127.0.0.1:8080/api/activity \
-  -H "Content-Type: application/json" -H "Authorization: Bearer <token>" \
+  -H "Content-Type: application/json" -H "Authorization: Bearer <管理员token>" \
   -d '{"title":"示例活动","content":"描述","total_quota":100}'
 
-# 报名
-curl -X POST http://127.0.0.1:8080/api/activity/1/signup -H "Authorization: Bearer <token>"
+# 报名（学生 token；管理员 token 报名返回 403）
+curl -X POST http://127.0.0.1:8080/api/activity/1/signup -H "Authorization: Bearer <学生token>"
 ```
 
 ## API
 
-统一响应格式：`{"code": 0, "msg": "ok", "data": ...}`，`code=0` 为成功；HTTP 状态码与业务 code 对应（400/401/429/500），body 结构不变。
+统一响应格式：`{"code": 0, "msg": "ok", "data": ...}`，`code=0` 为成功；HTTP 状态码与业务 code 对应（400/401/403/429/500），body 结构不变。
 
 | 方法 | 路径 | 说明 | 鉴权 |
 |---|---|---|---|
-| POST | `/api/register` | 注册，body: `{username, password}`（用户名3-50字符，密码6-72字符） | 无 |
-| POST | `/api/login` | 登录，返回 JWT token；失败统一返回"用户名或密码错误"（防账号枚举） | 无 |
-| POST | `/api/activity` | 创建活动，body: `{title, content, total_quota, start_time?, end_time?}`（标题1-128字符，名额1-1000000；时间Unix秒可选，`start_time` 未到返回「活动未开始报名」，`end_time` 过后立即拒绝报名，DB同步后对账清理运行期key） | Bearer |
-| POST | `/api/activity/:id/signup` | 报名（重复报名/名额不足/活动未开始/活动已结束/活动不存在均返回对应业务错误） | Bearer |
+| POST | `/api/register` | 注册，body: `{username, password}`（用户名3-50字符，密码6-72字符；只产生学生角色） | 无 |
+| POST | `/api/login` | 登录，返回 JWT token（`auth.admins` 白名单内用户签发 admin 角色，其余为 student）；失败统一返回"用户名或密码错误"（防账号枚举） | 无 |
+| POST | `/api/activity` | 创建活动，body: `{title, content, total_quota, start_time?, end_time?}`（标题1-128字符，名额1-1000000；时间Unix秒可选，`start_time` 未到返回「活动未开始报名」，`end_time` 过后立即拒绝报名，DB同步后对账清理运行期key） | Bearer（admin） |
+| POST | `/api/activity/:id/signup` | 报名（重复报名/名额不足/活动未开始/活动已结束/活动不存在均返回对应业务错误） | Bearer（学生） |
 | GET | `/metrics` | Prometheus 指标 | 无 |
 | GET | `/healthz` | 存活探针 | 无 |
 | GET | `/readyz` | 就绪探针（DB/Redis/MQ 全可用才200，供负载均衡摘流） | 无 |
@@ -181,7 +189,7 @@ Prometheus 抓取 `GET /metrics`，核心指标：
 
 ### 压测工具
 
-压测注册/登录阶段为单IP高并发，会触发公开接口限流，压测前请将 `ratelimit.ip_per_sec` 设为 `-1` 关闭 IP 限流（压测目标为核心报名链路）：
+压测注册/登录阶段为单IP高并发，会触发公开接口限流，压测前请将 `ratelimit.ip_per_sec` 设为 `-1` 关闭 IP 限流（压测目标为核心报名链路）；并确保 `-admin` 指定的用户名（默认 `admin`）已加入服务端 `auth.admins`（建活动需 admin 角色）：
 
 ```bash
 go run ./loadtest -users 30000 -qps 1000 -duration 30 \
@@ -190,7 +198,7 @@ go run ./loadtest -users 30000 -qps 1000 -duration 30 \
   -mq-pass <mq管理密码> -redis-pass <redis密码>
 ```
 
-参数：`-users` 用户数（每人报名一次）、`-quota` 活动名额（默认=用户数，抢报场景设小）、`-qps` 报名阶段目标 QPS、`-duration` 持续时间（秒）、`-burst` 突发模式（跳过 QPS 节奏器，全部请求同时发出）、`-dsn` MySQL 连接串（必填）、`-mq-url/-mq-user/-mq-pass` RabbitMQ 管理 API、`-redis-addr/-redis-pass` Redis、`-redis-sentinel/-redis-master-name` 一致性校验走哨兵 FailoverClient（故障演练场景用）。
+参数：`-users` 用户数（每人报名一次）、`-quota` 活动名额（默认=用户数，抢报场景设小）、`-qps` 报名阶段目标 QPS、`-duration` 持续时间（秒）、`-burst` 突发模式（跳过 QPS 节奏器，全部请求同时发出）、`-admin` 创建活动的管理员用户名（默认 `admin`，自动注册/登录）、`-dsn` MySQL 连接串（必填）、`-mq-url/-mq-user/-mq-pass` RabbitMQ 管理 API、`-redis-addr/-redis-pass` Redis、`-redis-sentinel/-redis-master-name` 一致性校验走哨兵 FailoverClient（故障演练场景用）。
 
 流程：注册 → 登录 → 建活动 → 受控速率报名 → 等待队列排空落库 → 一致性校验（Redis 名额/报名集合 vs MySQL 记录数/去重数）。
 

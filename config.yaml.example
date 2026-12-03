@@ -37,6 +37,12 @@ ratelimit:
   user_per_sec: 20
   ip_per_sec: 10
 
+# 管理员白名单：注册接口只产生学生角色；登录时命中该列表的用户签发 admin 角色 token
+# （管理员需先注册普通账号，加入列表后重新登录生效）
+auth:
+  admins: []
+  # admins: ["admin"]
+
 # jwt
 jwt:
   secret: "change-me"

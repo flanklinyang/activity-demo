@@ -30,8 +30,8 @@ var signUpLua = redis.NewScript(`
 
 	local quotaKey = KEYS[1]
 	local userSignKey = KEYS[2]
-	local endTimeKey = KEYS[3]
-	local startTimeKey = KEYS[4]
+	local startTimeKey = KEYS[3]
+	local endTimeKey = KEYS[4]
 	local userId = ARGV[1]
 
 	local quota = redis.call("GET", quotaKey)

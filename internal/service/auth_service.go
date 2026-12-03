@@ -1,6 +1,7 @@
 package service
 
 import (
+	"activity/config"
 	"activity/middleware"
 	"activity/model"
 	"activity/repository"
@@ -36,6 +37,14 @@ func Login(username, password string) (string, error) {
 	if err != nil {
 		return "", ErrBadCredential
 	}
-	token, err := middleware.GenerateToken(int64(u.ID), u.Username, u.Role)
+	// 角色提权：注册接口只产生学生，管理员由配置白名单在登录时鉴别签发
+	role := u.Role
+	for _, name := range config.Conf.Auth.Admins {
+		if name == username {
+			role = "admin"
+			break
+		}
+	}
+	token, err := middleware.GenerateToken(int64(u.ID), u.Username, role)
 	return token, err
 }

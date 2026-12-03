@@ -40,6 +40,9 @@ type AppConfig struct {
 		UserPerSec int `mapstructure:"user_per_sec"`
 		IPPerSec   int `mapstructure:"ip_per_sec"`
 	} `mapstructure:"ratelimit"`
+	Auth struct {
+		Admins []string `mapstructure:"admins"`
+	} `mapstructure:"auth"`
 	Jwt struct {
 		Secret     string `mapstructure:"secret"`
 		ExpireHour int    `mapstructure:"expire_hour"`
@@ -89,6 +92,9 @@ func Validate() error {
 	}
 	if Conf.Jwt.Secret == "change-me" || len(Conf.Jwt.Secret) < 32 {
 		log.Println("警告: jwt.secret 为默认值或长度不足32，生产环境请更换强密钥")
+	}
+	if len(Conf.Auth.Admins) == 0 {
+		log.Println("警告: auth.admins 未配置，将没有用户能创建活动")
 	}
 	return nil
 }

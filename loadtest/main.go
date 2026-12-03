@@ -1,7 +1,9 @@
 // 报名系统压测程序：注册 -> 登录 -> 建活动 -> 受控速率报名 -> 等待落库 -> 一致性校验
-// 用法: go run ./loadtest -users 30000 -qps 1000 -duration 30 \
-//   -dsn "root:xxx@tcp(127.0.0.1:3306)/activity_db?charset=utf8mb4&parseTime=True&loc=Local" \
-//   -mq-url "http://host:15672/api/queues/%2F/activity_signup_queue" -mq-pass xxx -redis-pass xxx
+//
+//	用法: go run ./loadtest -users 30000 -qps 1000 -duration 30 \
+//	  -dsn "root:xxx@tcp(127.0.0.1:3306)/activity_db?charset=utf8mb4&parseTime=True&loc=Local" \
+//	  -mq-url "http://host:15672/api/queues/%2F/activity_signup_queue" -mq-pass xxx -redis-pass xxx
+//
 // 名额与用户数不同（抢报场景）: -users 5000 -quota 100 -burst（同时突发，不按QPS匀速）
 package main
 
@@ -30,19 +32,20 @@ const (
 )
 
 var (
-	userCount = flag.Int("users", 30000, "用户数（每人报名一次，即总请求数）")
-	quota     = flag.Int("quota", 0, "活动名额（默认=用户数；设为0则与用户数相同）")
-	burst     = flag.Bool("burst", false, "突发模式：不按QPS匀速，全部请求同时发出")
-	targetQPS = flag.Int("qps", 1000, "报名阶段目标QPS（burst模式忽略）")
-	duration  = flag.Int("duration", 30, "报名阶段持续时间(秒)")
-	dsn       = flag.String("dsn", "", "MySQL DSN，落库校验用（必填）")
-	mqURL     = flag.String("mq-url", "", "RabbitMQ管理API队列地址，如 http://host:15672/api/queues/%2F/activity_signup_queue")
-	mqUser    = flag.String("mq-user", "admin", "RabbitMQ管理API用户名")
-	mqPass    = flag.String("mq-pass", "", "RabbitMQ管理API密码")
+	userCount     = flag.Int("users", 30000, "用户数（每人报名一次，即总请求数）")
+	quota         = flag.Int("quota", 0, "活动名额（默认=用户数；设为0则与用户数相同）")
+	burst         = flag.Bool("burst", false, "突发模式：不按QPS匀速，全部请求同时发出")
+	targetQPS     = flag.Int("qps", 1000, "报名阶段目标QPS（burst模式忽略）")
+	duration      = flag.Int("duration", 30, "报名阶段持续时间(秒)")
+	dsn           = flag.String("dsn", "", "MySQL DSN，落库校验用（必填）")
+	mqURL         = flag.String("mq-url", "", "RabbitMQ管理API队列地址，如 http://host:15672/api/queues/%2F/activity_signup_queue")
+	mqUser        = flag.String("mq-user", "admin", "RabbitMQ管理API用户名")
+	mqPass        = flag.String("mq-pass", "", "RabbitMQ管理API密码")
 	redisAddr     = flag.String("redis-addr", "127.0.0.1:6379", "Redis地址")
 	redisPass     = flag.String("redis-pass", "", "Redis密码")
 	redisSentinel = flag.String("redis-sentinel", "", "哨兵地址列表（逗号分隔），提供则一致性校验走FailoverClient跟随当前主")
 	redisMaster   = flag.String("redis-master-name", "mymaster", "哨兵监控的主名")
+	adminUser     = flag.String("admin", "admin", "创建活动的管理员用户名（需已加入服务端 auth.admins 白名单）")
 )
 
 // 大连接池+keep-alive复用，避免每请求新建TCP连接耗尽客户端端口
@@ -240,8 +243,26 @@ func main() {
 		return
 	}
 
-	// ---------- 阶段3: 创建活动 ----------
-	m, err := postJSON("/api/activity", tokens[0], map[string]any{
+	// ---------- 阶段3: 管理员登录并创建活动（建活动需 admin 角色） ----------
+	if _, err := postJSON("/api/register", "", map[string]string{
+		"username": *adminUser, "password": password,
+	}); err != nil {
+		fmt.Println("注册管理员失败:", err)
+		return
+	}
+	am, err := postJSON("/api/login", "", map[string]string{
+		"username": *adminUser, "password": password,
+	})
+	if err != nil {
+		fmt.Println("管理员登录失败:", err)
+		return
+	}
+	adminToken, _ := am["data"].(map[string]any)["token"].(string)
+	if adminToken == "" {
+		fmt.Printf("管理员登录失败（请确认 %q 已加入服务端 auth.admins 白名单）\n", *adminUser)
+		return
+	}
+	m, err := postJSON("/api/activity", adminToken, map[string]any{
 		"title":       fmt.Sprintf("loadtest-quota%d", effQuota),
 		"content":     "formal",
 		"total_quota": effQuota,

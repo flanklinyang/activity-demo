@@ -34,6 +34,8 @@ func httpStatus(code int) int {
 	switch {
 	case code == http.StatusUnauthorized:
 		return http.StatusUnauthorized
+	case code == http.StatusForbidden:
+		return http.StatusForbidden
 	case code == http.StatusTooManyRequests:
 		return http.StatusTooManyRequests
 	case code >= 500:

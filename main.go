@@ -84,13 +84,13 @@ func main() {
 		public.POST("/login", handler.Login)
 	}
 
-	// 需要登录鉴权
+	// 需要登录鉴权（角色隔离：管理员创建活动，学生报名）
 	api := r.Group("/api")
 	api.Use(middleware.JwtAuth())
 	api.Use(middleware.Limiter())
 	{
-		api.POST("/activity", handler.CreateActivity)
-		api.POST("/activity/:id/signup", handler.SignUp)
+		api.POST("/activity", middleware.RequireRole("admin"), handler.CreateActivity)
+		api.POST("/activity/:id/signup", middleware.RequireRole("student"), handler.SignUp)
 	}
 
 	srv := &http.Server{
